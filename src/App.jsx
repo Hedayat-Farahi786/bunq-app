@@ -10,14 +10,17 @@ import NavBar from './components/NavBar'
 import ActionToast from './components/ActionToast'
 
 export default function App() {
-  const { initialized, initializeApp } = useAetherStore()
+  const { initialized, initializeApp, theme } = useAetherStore()
 
   useEffect(() => { initializeApp() }, [])
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+  }, [theme])
 
   if (!initialized) return <SplashScreen />
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell app-shell--${theme}`}>
       <NavBar />
       <div className="page-content scrollable">
         <Routes>

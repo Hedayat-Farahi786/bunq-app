@@ -20,3 +20,9 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Aether DB (local SQLite)
+server/data/
+*.db
+*.db-wal
+*.db-shm

@@ -10,7 +10,7 @@
  *   ollama pull mistral        (text-only, quality)
  */
 
-export async function callOllama({ systemPrompt, userMessage, imageBase64 }) {
+export async function callOllama({ systemPrompt, userMessage, imageBase64, priorTurns = [] }) {
   const baseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434'
   const model   = process.env.OLLAMA_MODEL    || 'llama3.2'
 
@@ -19,6 +19,13 @@ export async function callOllama({ systemPrompt, userMessage, imageBase64 }) {
   const messages = [
     { role: 'system', content: systemPrompt },
   ]
+
+  for (const turn of priorTurns) {
+    const userText = (turn.voice_text || '').trim()
+    const reply    = (turn.voice_response || '').trim()
+    if (userText) messages.push({ role: 'user',      content: userText })
+    if (reply)    messages.push({ role: 'assistant', content: reply })
+  }
 
   if (imageBase64 && isVisionModel) {
     messages.push({

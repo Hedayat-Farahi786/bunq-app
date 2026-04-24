@@ -17,6 +17,29 @@ import { apiClient } from './apiClient.js'
 // Falls back to whatever DEFAULT_AI_PROVIDER is set on the backend
 let selectedProvider = localStorage.getItem('aether_provider') || 'auto'
 
+// ── Session identity ──────────────────────────────────────
+// A session groups consecutive turns the user treats as "one conversation".
+// The server replays turns with the same sessionId as a real messages[]
+// history so Aether can handle references like "what about last week?"
+// without losing context between requests.
+//
+// Stored in sessionStorage (per-tab, cleared on tab close). The user can
+// start a fresh thread by calling aetherAI.newSession().
+const SESSION_KEY = 'aether_session_id'
+function loadSession() {
+  try {
+    const existing = sessionStorage.getItem(SESSION_KEY)
+    if (existing) return existing
+    const fresh = (crypto?.randomUUID?.() ||
+                   `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`)
+    sessionStorage.setItem(SESSION_KEY, fresh)
+    return fresh
+  } catch {
+    return `sess_${Date.now()}`
+  }
+}
+let sessionId = typeof window !== 'undefined' ? loadSession() : null
+
 export const aetherAI = {
 
   // ── Provider management ────────────────────────────────────
@@ -26,6 +49,18 @@ export const aetherAI = {
   setProvider: (provider) => {
     selectedProvider = provider
     localStorage.setItem('aether_provider', provider)
+  },
+
+  // ── Session management ────────────────────────────────────
+
+  getSessionId: () => sessionId,
+
+  /** Start a fresh conversation thread — next request begins a new session. */
+  newSession: () => {
+    sessionId = (crypto?.randomUUID?.() ||
+                 `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`)
+    try { sessionStorage.setItem(SESSION_KEY, sessionId) } catch {}
+    return sessionId
   },
 
   /** Fetch live status of all configured providers from backend */
@@ -41,14 +76,37 @@ export const aetherAI = {
     try {
       const { result } = await apiClient.post('/ai/analyse', {
         provider:         selectedProvider === 'auto' ? undefined : selectedProvider,
-        userMessage:      voiceText || '',
+        userMessage:      voiceText || 'Analyse the current scene.',
         imageBase64:      imageBase64 || null,
         financialContext: financialContext || null,
+        sessionId,
       })
       return result
     } catch (err) {
       console.warn('[Aether AI] Backend unavailable, using local fallback:', err.message)
       return localFallback(voiceText)
+    }
+  },
+
+  /**
+   * Identify up to 3 products in the frame + estimate prices.
+   * Returns { products: [ { name, brand, category, priceEstimate, priceLow, priceHigh, bbox, details, confidence } ], sceneNote }.
+   */
+  identifyProducts: async ({ imageBase64, hint }) => {
+    if (!imageBase64) throw new Error('imageBase64 required')
+    try {
+      const { result } = await apiClient.post('/ai/identify', {
+        provider: selectedProvider === 'auto' ? undefined : selectedProvider,
+        imageBase64,
+        hint: hint || null,
+      })
+      return result
+    } catch (err) {
+      console.warn('[Aether AI] identify failed:', err.message)
+      return {
+        products: [],
+        sceneNote: err.message || 'Could not reach identification service.',
+      }
     }
   },
 

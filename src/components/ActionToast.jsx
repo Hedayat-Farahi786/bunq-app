@@ -5,11 +5,11 @@ import { Loader } from 'lucide-react'
 
 export default function ActionToast() {
   const { actionLog } = useAetherStore()
-  const executing = actionLog.find(a => a.status === 'executing')
+  const live = actionLog.find(a => a.status === 'executing' && !a.hydrated)
 
   return (
     <AnimatePresence>
-      {executing && (
+      {live && (
         <motion.div
           className="executing-chip"
           initial={{ opacity: 0, y: -12, scale: 0.92 }}
@@ -18,7 +18,7 @@ export default function ActionToast() {
           transition={{ duration: 0.18 }}
         >
           <Loader size={13} className="spin" />
-          {executing.label || 'Executing action…'}
+          {live.label || live.description || 'Executing action…'}
         </motion.div>
       )}
     </AnimatePresence>

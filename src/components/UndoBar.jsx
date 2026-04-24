@@ -1,8 +1,19 @@
 import React, { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { RotateCcw, X } from 'lucide-react'
+import { RotateCcw, X, Check } from 'lucide-react'
 import { useAetherStore } from '../store/aetherStore'
 import toast from 'react-hot-toast'
+
+const TYPE_LABELS = {
+  BLOCK_CARD:      'Card frozen',
+  UNBLOCK_CARD:    'Card unfrozen',
+  TRANSFER:        'Money moved',
+  SAVINGS_BOOST:   'Saved to goal',
+  PAYMENT_REQUEST: 'Split request sent',
+  ROUND_UP_SWEEP:  'Round-ups swept',
+  GOAL_AUTOPILOT:  'Split across goals',
+  SET_LIMIT:       'Limit set',
+}
 
 export default function UndoBar() {
   const { pendingUndo, undoLastAction, clearUndo, actionLog } = useAetherStore()
@@ -24,37 +35,43 @@ export default function UndoBar() {
     toast.success('Action reversed')
   }
 
-  const lastEntry = pendingUndo
+  const entry = pendingUndo
     ? actionLog.find(a => a.id === pendingUndo.entryId)
     : null
+
+  // Title: use type label, fallback to entry label, fallback to generic
+  const title = TYPE_LABELS[entry?.type] || entry?.label || 'Done'
+  // Detail: the result message from the store (always accurate)
+  const detail = entry?.result?.message
 
   return (
     <AnimatePresence>
       {pendingUndo && timeLeft > 0 && (
         <motion.div
           className="undo-bar"
-          initial={{ y: 60, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          exit={{ y: 60, opacity: 0 }}
-          transition={{ type: 'spring', damping: 26, stiffness: 280 }}
+          initial={{ opacity: 0, y: -12, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -8, scale: 0.97 }}
+          transition={{ type: 'spring', damping: 28, stiffness: 320 }}
         >
+          {/* Timer bar at bottom */}
           <div className="undo-timer-track">
             <div className="undo-timer-fill" style={{ '--pct': `${(timeLeft / 10) * 100}%` }} />
           </div>
+
           <div className="undo-body">
-            <div>
-              <div className="undo-label">Action completed</div>
-              {lastEntry?.result?.message && (
-                <div className="undo-detail">{lastEntry.result.message}</div>
-              )}
+            <div className="undo-icon"><Check size={13} /></div>
+            <div className="undo-text">
+              <div className="undo-label">{title}</div>
+              {detail && <div className="undo-detail">{detail}</div>}
             </div>
             <div className="undo-actions-row">
               <button className="btn-undo" onClick={handleUndo}>
-                <RotateCcw size={12} />
-                Undo ({timeLeft}s)
+                <RotateCcw size={11} />
+                Undo · {timeLeft}s
               </button>
-              <button className="btn-undo-x" onClick={clearUndo}>
-                <X size={12} />
+              <button className="btn-undo-x" onClick={clearUndo} aria-label="Dismiss">
+                <X size={11} />
               </button>
             </div>
           </div>

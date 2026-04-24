@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
 
     server: {
-      port: 3000,
+      port: 5173,
       host: true,
       // Proxy all /api calls to the Express backend.
       // This means the browser never needs to know the backend port,
@@ -18,6 +18,15 @@ export default defineConfig(({ mode }) => {
           target:      `http://localhost:${env.PORT || 3001}`,
           changeOrigin: true,
           secure:       false,
+          // CRITICAL for TTS streaming: disable proxy-level buffering so chunks
+          // flow to the browser the instant the server emits them.
+          ws:           false,
+          configure(proxy) {
+            proxy.on('proxyRes', (proxyRes) => {
+              delete proxyRes.headers['content-length']
+              proxyRes.headers['cache-control'] = 'no-store'
+            })
+          },
         },
       },
     },

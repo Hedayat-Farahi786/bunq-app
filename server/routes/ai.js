@@ -1,31 +1,160 @@
 import { Router } from 'express'
-import { dispatchAI, getProviderStatus } from '../providers/index.js'
+import { Agent as UndiciAgent } from 'undici'
+import { dispatchAI, dispatchIdentify, getProviderStatus } from '../providers/index.js'
+import {
+  buildCacheKey, cacheLookup, cacheWrite, runWithDedup, shouldCacheResponse,
+} from '../services/cache.js'
+import { recordConversation, buildMemoryBlock, getSessionTurns } from '../services/memory.js'
 
 export const aiRouter = Router()
+
+const DEFAULT_USER = () => process.env.BUNQ_USER_ID || 'single-user'
+
+// Undici keep-alive dispatcher for ElevenLabs.
+//
+// Node's global `fetch` is powered by undici; passing an `Agent` via the
+// `dispatcher` option actually reuses the TCP+TLS connection across requests.
+// (The old `https.Agent` was ignored by fetch — dead code.)
+const elevenDispatcher = new UndiciAgent({
+  keepAliveTimeout: 30_000,
+  keepAliveMaxTimeout: 60_000,
+  connections: 4,
+  pipelining: 1,
+})
+
+// Prime DNS/TLS + a pooled connection so the very first user-facing TTS
+// request doesn't pay for the handshake. Fire-and-forget.
+if (process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_API_KEY.trim()) {
+  fetch('https://api.elevenlabs.io/v1/voices', {
+    method: 'GET',
+    headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY },
+    dispatcher: elevenDispatcher,
+  }).catch(() => {})
+}
 
 /**
  * POST /api/ai/analyse
  * Body: { provider?, userMessage, imageBase64?, financialContext? }
- * Returns structured Aether AI response
  */
 aiRouter.post('/analyse', async (req, res, next) => {
   try {
-    const { provider, userMessage, imageBase64, financialContext } = req.body
+    const { provider, userMessage, imageBase64, financialContext, sessionId } = req.body
 
     if (!userMessage && !imageBase64) {
       return res.status(400).json({ error: 'Either userMessage or imageBase64 is required' })
     }
 
-    // Build a rich user message including financial context
-    const enrichedMessage = buildEnrichedMessage(userMessage, financialContext)
+    const effectiveProvider = provider || process.env.DEFAULT_AI_PROVIDER || 'claude'
+    const userId = DEFAULT_USER()
+    const sid    = (typeof sessionId === 'string' && sessionId.trim()) ? sessionId.trim().slice(0, 64) : null
+    const t0 = Date.now()
 
-    const result = await dispatchAI({
-      provider:     provider || undefined,
-      userMessage:  enrichedMessage,
-      imageBase64:  imageBase64 || null,
+    // ── 1. Cache lookup (scoped to session so replies don't leak across tabs) ─
+    const cacheKey = buildCacheKey({
+      provider: effectiveProvider, userId, userMessage, imageBase64, financialContext,
+      sessionId: sid,
+    })
+    const cached = await cacheLookup(cacheKey)
+    if (cached.hit) {
+      recordConversation({
+        userId, sessionId: sid, userMessage,
+        emotionalTone: financialContext?.emotionalTone,
+        intent: financialContext?.intent,
+        result: cached.response,
+        provider: effectiveProvider,
+        latencyMs: Date.now() - t0,
+        cacheHit: true,
+      }).catch(err => {
+        if (process.env.DEBUG_MEMORY) console.warn('[memory] cached conversation log failed:', err.message)
+      })
+      return res.json({
+        ok: true,
+        provider: effectiveProvider,
+        cached: cached.tier,
+        latencyMs: Date.now() - t0,
+        result: cached.response,
+      })
+    }
+
+    // ── 2. Load prior turns for this session + long-term memory block ──
+    //
+    //   priorTurns → threaded into the provider's `messages` array (real
+    //                multi-turn). Lets the user say "what about last week?"
+    //                and have Aether understand the referent.
+    //   memoryBlock → summaries of older conversations, learned traits, and
+    //                merchant overrides. Injected as text in the enriched
+    //                user message; covers stuff outside the current session.
+    const priorTurns = await getSessionTurns(userId, sid, 12).catch(() => [])
+    const memoryBlock = await buildMemoryBlock(
+      userId, financialContext,
+      { skipRecentConversations: priorTurns.length > 0 },
+    ).catch(() => '')
+    const enrichedMessage = buildEnrichedMessage(userMessage, financialContext, memoryBlock, priorTurns.length)
+
+    // ── 3. Stampede-protected upstream call ─────────────────
+    const result = await runWithDedup(cacheKey, () => dispatchAI({
+      provider:    provider || undefined,
+      userMessage: enrichedMessage,
+      imageBase64: imageBase64 || null,
+      priorTurns,
+    }))
+
+    const latencyMs = Date.now() - t0
+
+    // ── 4. Cache-write (only for safe-to-replay responses) ──
+    if (shouldCacheResponse(result)) {
+      cacheWrite(cacheKey, userId, result, { provider: effectiveProvider }).catch(() => {})
+    }
+
+    // ── 5. Persist conversation (fire-and-forget) ───────────
+    recordConversation({
+      userId, sessionId: sid, userMessage,
+      emotionalTone: financialContext?.emotionalTone,
+      intent: financialContext?.intent,
+      result,
+      provider: effectiveProvider,
+      latencyMs,
+      cacheHit: false,
+    }).catch(err => {
+      if (process.env.DEBUG_MEMORY) console.warn('[memory] conversation log failed:', err.message)
     })
 
-    res.json({ ok: true, provider: provider || process.env.DEFAULT_AI_PROVIDER || 'claude', result })
+    res.json({
+      ok: true,
+      provider: effectiveProvider,
+      cached: false,
+      latencyMs,
+      result,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+/**
+ * POST /api/ai/identify
+ * Identify one purchasable product in an image + estimate its price.
+ * Body: { provider?, imageBase64, hint? }
+ */
+aiRouter.post('/identify', async (req, res, next) => {
+  try {
+    const { provider, imageBase64, hint } = req.body
+
+    if (!imageBase64) {
+      return res.status(400).json({ error: 'imageBase64 is required' })
+    }
+
+    const userMessage = hint
+      ? `Look at this image and list the products you see. Extra hint: "${hint}". Respond with the JSON schema from the system prompt.`
+      : 'Look at this image and list up to 3 products you see. For each, give a name, category, EU retail price, and bounding box. Respond with the JSON schema from the system prompt.'
+
+    const result = await dispatchIdentify({
+      provider:    provider || undefined,
+      userMessage,
+      imageBase64,
+    })
+
+    res.json({ ok: true, result })
   } catch (err) {
     next(err)
   }
@@ -33,7 +162,6 @@ aiRouter.post('/analyse', async (req, res, next) => {
 
 /**
  * GET /api/ai/providers
- * Returns status of all configured AI providers
  */
 aiRouter.get('/providers', async (req, res, next) => {
   try {
@@ -45,61 +173,277 @@ aiRouter.get('/providers', async (req, res, next) => {
 })
 
 /**
- * POST /api/ai/transcribe
- * Placeholder for Whisper-based voice transcription.
- * Currently returns the text from the frontend Web Speech API.
- * Replace with: OpenAI Whisper, Deepgram, or AssemblyAI.
+ * POST /api/ai/speak
+ * Converts text to speech with the lowest possible first-audio latency.
+ *
+ * Priority: ElevenLabs streaming (MP3) → Gemini TTS (full WAV). The ElevenLabs
+ * stream endpoint returns audio chunks as they're generated, so the browser can
+ * start playback within ~300ms instead of waiting for the full reply.
+ *
+ * Body: { text: string, voiceId?: string }
+ */
+aiRouter.post('/speak', async (req, res, next) => {
+  try {
+    const { text, voiceId } = req.body
+    if (!text || typeof text !== 'string') {
+      return res.status(400).json({ error: 'text is required' })
+    }
+
+    // ── 1. ElevenLabs (preferred) ──────────────────────────────
+    const elevenKey = process.env.ELEVENLABS_API_KEY
+    if (elevenKey && elevenKey.trim() && !elevenKey.startsWith('sk_REPLACE')) {
+      const voice  = voiceId || process.env.ELEVENLABS_VOICE_ID || 'EXAVITQu4vr4xnSDxMAL'
+      const model  = process.env.ELEVENLABS_MODEL_ID || 'eleven_flash_v2_5'
+      // MP3 at 22050Hz / 32kbps — small (= less to download) and decodes
+      // in every browser without WebAudio juggling. ElevenLabs' streaming
+      // endpoint emits frame-by-frame so the audio element can start playing
+      // long before the file completes.
+      const output = 'mp3_22050_32'
+      const url = `https://api.elevenlabs.io/v1/text-to-speech/${voice}/stream` +
+                  `?optimize_streaming_latency=4&output_format=${output}`
+
+      try {
+        const t0 = Date.now()
+        const r = await fetch(url, {
+          method: 'POST',
+          dispatcher: elevenDispatcher,   // reuse TCP+TLS via undici pool
+          headers: {
+            'xi-api-key':    elevenKey,
+            'Content-Type':  'application/json',
+            // Identity encoding — gzip would buffer frames and block streaming.
+            'Accept-Encoding': 'identity',
+          },
+          body: JSON.stringify({
+            text,
+            model_id: model,
+            voice_settings: {
+              stability:         0.35,
+              similarity_boost:  0.80,
+              style:             0.55,
+              use_speaker_boost: true,
+            },
+            // 'off' skips the text-normalisation pass entirely — the single
+            // biggest latency reducer after latency=4. We normalise client-side.
+            apply_text_normalization: 'off',
+          }),
+          signal: AbortSignal.timeout(20_000),
+        })
+
+        if (r.ok && r.body) {
+          res.set('Content-Type', 'audio/mpeg')
+          res.set('Cache-Control', 'no-store')
+          res.set('X-Accel-Buffering', 'no')      // disable nginx buffering if present
+          res.set('Transfer-Encoding', 'chunked')
+          res.flushHeaders()                       // send headers NOW, don't wait for first body chunk
+          const ttfb = Date.now() - t0
+          console.log(`[TTS] EL TTFB: ${ttfb}ms (${output}, ${text.length}c)`)
+
+          // Pump chunks manually instead of using Readable.fromWeb().pipe(res).
+          // .pipe() wraps the web stream in a Node Readable with a 16kB buffer
+          // that can delay small MP3 frames by hundreds of ms. Manual pump
+          // writes each chunk to `res` the instant it arrives from undici,
+          // which is what we want for low-latency streaming audio.
+          ;(async () => {
+            const reader = r.body.getReader()
+            let firstChunkAt = null
+            try {
+              while (true) {
+                const { done, value } = await reader.read()
+                if (done) break
+                if (!firstChunkAt) {
+                  firstChunkAt = Date.now()
+                  console.log(`[TTS] EL first-chunk: ${firstChunkAt - t0}ms`)
+                }
+                // Backpressure-aware write.
+                if (!res.write(value)) {
+                  await new Promise(resolve => res.once('drain', resolve))
+                }
+              }
+            } catch (err) {
+              console.warn('[TTS] stream error:', err.message)
+            } finally {
+              try { res.end() } catch {}
+            }
+          })()
+          return
+        }
+        const errText = await r.text().catch(() => '')
+        console.warn(`[TTS] ElevenLabs ${r.status}: ${errText.slice(0, 200)} — falling back to Gemini`)
+      } catch (err) {
+        console.warn('[TTS] ElevenLabs request failed, falling back:', err.message)
+      }
+    }
+
+    // ── 2. Gemini TTS (fallback) ───────────────────────────────
+    const geminiKey = process.env.GEMINI_API_KEY
+    if (!geminiKey || geminiKey.startsWith('AIza_REPLACE')) {
+      return res.status(503).json({ error: 'No TTS provider configured (set ELEVENLABS_API_KEY or GEMINI_API_KEY).' })
+    }
+
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${geminiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
+            },
+          },
+        }),
+      }
+    )
+
+    if (!response.ok) {
+      const err = await response.text()
+      console.error('[TTS] Gemini error:', err)
+      return res.status(response.status).json({ error: 'TTS failed' })
+    }
+
+    const data = await response.json()
+    const b64 = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data
+    if (!b64) return res.status(500).json({ error: 'No audio in response' })
+
+    const audio = Buffer.from(b64, 'base64')
+    res.set('Content-Type', 'audio/wav')
+    res.set('Content-Length', audio.length)
+    res.send(audio)
+  } catch (err) {
+    next(err)
+  }
+})
+
+/**
+ * GET /api/ai/tts-status — lets the frontend know which engine is live
+ * without having to fire a real TTS request.
+ */
+aiRouter.get('/tts-status', (req, res) => {
+  const el = process.env.ELEVENLABS_API_KEY
+  const ge = process.env.GEMINI_API_KEY
+  res.json({
+    elevenlabs: !!(el && el.trim() && !el.startsWith('sk_REPLACE')),
+    gemini:     !!(ge && !ge.startsWith('AIza_REPLACE')),
+    voiceId:    process.env.ELEVENLABS_VOICE_ID || null,
+    modelId:    process.env.ELEVENLABS_MODEL_ID || null,
+  })
+})
+
+/**
+ * POST /api/ai/transcribe — passthrough for server-side transcription hook
  */
 aiRouter.post('/transcribe', async (req, res) => {
-  // The frontend uses Web Speech API directly for now.
-  // This endpoint is here for when you want server-side transcription.
   res.json({ ok: true, text: req.body.text || '', source: 'passthrough' })
 })
 
-// ── Helpers ───────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+// Context builder — turns financial state into rich AI context
+// ─────────────────────────────────────────────────────────────
 
-function buildEnrichedMessage(voiceText, ctx) {
+function buildEnrichedMessage(voiceText, ctx, memoryBlock = '', priorTurnsCount = 0) {
   if (!ctx) return voiceText || 'Analyse the current scene.'
 
   const lines = []
 
+  // ── Persistent memory (conversations, traits, merchant overrides) ──
+  if (memoryBlock && memoryBlock.trim()) {
+    lines.push(memoryBlock.trim())
+    lines.push('')
+  }
+
+  // ── Intent hint (the client's best guess at what the user wants) ──
+  if (ctx.intent) {
+    lines.push(`INTENT: ${ctx.intent}`)
+    if (ctx.intent === 'IDENTIFY_FOLLOWUP' && ctx.identifiedProduct) {
+      const p = ctx.identifiedProduct
+      lines.push('VISION PIPELINE ALREADY IDENTIFIED:')
+      lines.push(`  Product: ${[p.brand, p.name].filter(Boolean).join(' ') || p.name}`)
+      lines.push(`  Category: ${p.category || 'Other'}`)
+      lines.push(`  Price estimate: €${p.priceEstimate}${p.priceLow && p.priceHigh ? ` (range €${p.priceLow}–€${p.priceHigh})` : ''}`)
+      lines.push('Use THIS product. Do not re-describe the image.')
+    }
+    lines.push('')
+  }
+
+  // ── Voice / intent ──────────────────────────────────────────
   if (voiceText) {
     const tone = ctx.emotionalTone || 'neutral'
-    lines.push(`User said (emotional tone: ${tone}): "${voiceText}"`)
+    lines.push(`USER REQUEST (emotional tone: ${tone}):`)
+    lines.push(`"${voiceText}"`)
+    lines.push('')
   } else {
-    lines.push('No voice input — analyse the camera scene.')
+    lines.push('No voice input — perform a proactive camera scene analysis.')
+    lines.push('')
+  }
+
+  // ── Identity ────────────────────────────────────────────────
+  lines.push('═══ USER FINANCIAL PROFILE ═══')
+  if (ctx.user?.name) lines.push(`Name: ${ctx.user.name}`)
+  if (ctx.totalBalance != null) {
+    lines.push(`Total balance: €${Number(ctx.totalBalance).toFixed(2)}`)
+  }
+  if (ctx.cardBlocked) lines.push('⚠️  Card status: FROZEN (temporarily blocked)')
+
+  // ── Accounts ────────────────────────────────────────────────
+  if (ctx.accounts?.length) {
+    lines.push('')
+    lines.push('Accounts:')
+    ctx.accounts.forEach(a => {
+      lines.push(`  • ${a.label}: €${Number(a.balance).toFixed(2)} (${a.currency || 'EUR'})`)
+    })
+  }
+
+  // ── Goals ───────────────────────────────────────────────────
+  if (ctx.goals?.length) {
+    lines.push('')
+    lines.push('Savings goals:')
+    ctx.goals.forEach(g => {
+      const pct = Math.round((g.current / g.target) * 100)
+      const remaining = (g.target - g.current).toFixed(2)
+      lines.push(`  • ${g.icon || ''} ${g.name}: €${g.current} / €${g.target} (${pct}% — €${remaining} to go)`)
+      if (g.deadline) lines.push(`    Deadline: ${g.deadline}`)
+    })
+  }
+
+  // ── Spending patterns ───────────────────────────────────────
+  if (ctx.spendingPatterns) {
+    const sp = ctx.spendingPatterns
+    lines.push('')
+    lines.push('Spending patterns:')
+    if (sp.weekly) {
+      const wTrend = sp.weekly.trend > 0 ? `↑ ${sp.weekly.trend}% above avg` : sp.weekly.trend < 0 ? `↓ ${Math.abs(sp.weekly.trend)}% below avg` : 'on track'
+      lines.push(`  This week: €${sp.weekly.current} (avg €${sp.weekly.avg}/week — ${wTrend})`)
+    }
+    if (sp.monthly) {
+      const mTrend = sp.monthly.trend > 0 ? `↑ ${sp.monthly.trend}% above avg` : sp.monthly.trend < 0 ? `↓ ${Math.abs(sp.monthly.trend)}% below avg` : 'on track'
+      lines.push(`  This month: €${sp.monthly.current} (avg €${sp.monthly.avg}/month — ${mTrend})`)
+    }
+    if (sp.categories?.length) {
+      lines.push('  Category breakdown:')
+      sp.categories.slice(0, 6).forEach(c => {
+        lines.push(`    - ${c.name}: €${c.amount} (${c.pct}% of total)`)
+      })
+    }
+  }
+
+  // ── Recent transactions ─────────────────────────────────────
+  if (ctx.transactions?.length) {
+    lines.push('')
+    lines.push('Recent transactions (last 10):')
+    ctx.transactions.slice(0, 10).forEach(tx => {
+      const sign = tx.amount > 0 ? '+' : ''
+      const date = new Date(tx.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+      lines.push(`  ${date}  ${tx.merchant || tx.description || 'Payment'}  ${sign}€${Math.abs(tx.amount).toFixed(2)}`)
+    })
   }
 
   lines.push('')
-  lines.push('=== USER FINANCIAL CONTEXT ===')
-
-  if (ctx.user?.name)    lines.push(`User: ${ctx.user.name}`)
-  if (ctx.totalBalance != null) lines.push(`Total balance: €${Number(ctx.totalBalance).toFixed(2)}`)
-  if (ctx.cardBlocked)   lines.push('Card status: BLOCKED')
-
-  if (ctx.accounts?.length) {
-    lines.push('Accounts:')
-    ctx.accounts.forEach(a => lines.push(`  - ${a.label}: €${Number(a.balance).toFixed(2)}`))
-  }
-
-  if (ctx.goals?.length) {
-    lines.push('Savings goals:')
-    ctx.goals.forEach(g =>
-      lines.push(`  - ${g.name}: €${g.current}/${g.target} (${Math.round(g.current/g.target*100)}%)`)
-    )
-  }
-
-  if (ctx.spendingPatterns?.weekly) {
-    const w = ctx.spendingPatterns.weekly
-    lines.push(`Weekly spending: €${w.current} (avg €${w.avg}, trend ${w.trend > 0 ? '+' : ''}${w.trend}%)`)
-  }
-
-  if (ctx.spendingPatterns?.categories?.length) {
-    const top3 = ctx.spendingPatterns.categories.slice(0, 3)
-    lines.push(`Top categories: ${top3.map(c => `${c.name} €${c.amount}`).join(', ')}`)
-  }
-
-  lines.push('=== END CONTEXT ===')
+  lines.push('═══ END PROFILE ═══')
+  lines.push('')
+  lines.push('Now analyse the camera scene and/or voice request above.')
+  lines.push('Produce the JSON response as specified. Be specific with amounts — use the actual numbers from this profile.')
 
   return lines.join('\n')
 }
